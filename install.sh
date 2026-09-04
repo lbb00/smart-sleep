@@ -12,6 +12,11 @@ PLIST_NAME="com.smart-sleep.plist"
 SUDOERS_FILE="/etc/sudoers.d/smart-sleep"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOG_FILE="${SMART_SLEEP_LOG:-/tmp/smart-sleep.log}"
+LAUNCH_LOG="${LOG_FILE}.launchd"
+LAUNCH_DOMAIN="gui/$(id -u)"
+LAUNCHCTL_BIN="${SMART_SLEEP_LAUNCHCTL_BIN:-launchctl}"
+SLEEP_BIN="${SMART_SLEEP_SLEEP_BIN:-sleep}"
+BOOTSTRAP_ATTEMPTS="${SMART_SLEEP_BOOTSTRAP_ATTEMPTS:-5}"
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -22,6 +27,22 @@ info()  { echo -e "${GREEN}[✓]${NC} $1"; }
 warn()  { echo -e "${YELLOW}[!]${NC} $1"; }
 error() { echo -e "${RED}[✗]${NC} $1"; exit 1; }
 
+bootstrap_service_with_retry() {
+    local attempt=1
+    while ! "$LAUNCHCTL_BIN" bootstrap "$LAUNCH_DOMAIN" "$LAUNCH_AGENT_DIR/$PLIST_NAME"; do
+        if [ "$attempt" -ge "$BOOTSTRAP_ATTEMPTS" ]; then
+            return 1
+        fi
+        warn "LaunchAgent start failed; retrying (${attempt}/${BOOTSTRAP_ATTEMPTS})..."
+        "$SLEEP_BIN" 1
+        attempt=$((attempt + 1))
+    done
+}
+
+if [ "${SMART_SLEEP_INSTALL_SOURCE_ONLY:-0}" = "1" ]; then
+    return 0
+fi
+
 echo ""
 echo "  smart-sleep installer"
 echo "  ─────────────────────"
@@ -30,12 +51,18 @@ echo ""
 # Check macOS
 [ "$(uname)" = "Darwin" ] || error "This tool only works on macOS"
 
-# Stop existing instance
-if pgrep -f "smart-sleep start" > /dev/null 2>&1; then
-    warn "Stopping existing smart-sleep instance..."
-    launchctl unload "$LAUNCH_AGENT_DIR/$PLIST_NAME" 2>/dev/null || true
-    pkill -f "smart-sleep start" 2>/dev/null || true
-    sleep 1
+# Stop any existing service, including a registered service whose executable is missing.
+if "$LAUNCHCTL_BIN" print "$LAUNCH_DOMAIN/com.smart-sleep" > /dev/null 2>&1; then
+    warn "Stopping existing smart-sleep service..."
+    "$LAUNCHCTL_BIN" bootout "$LAUNCH_DOMAIN/com.smart-sleep" 2>/dev/null || true
+fi
+"$SLEEP_BIN" 1
+if [ -f /tmp/smart-sleep.pid ]; then
+    old_pid=$(cat /tmp/smart-sleep.pid 2>/dev/null)
+    old_command=$(ps -p "$old_pid" -o command= 2>/dev/null || true)
+    case "$old_command" in
+        *smart-sleep*" daemon") kill "$old_pid" 2>/dev/null || true ;;
+    esac
 fi
 
 # Install script
@@ -72,23 +99,28 @@ cat > "$LAUNCH_AGENT_DIR/$PLIST_NAME" <<EOF
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
     <key>EnvironmentVariables</key>
     <dict>
         <key>SMART_SLEEP_LOG</key>
         <string>${LOG_FILE}</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>${LOG_FILE}</string>
+    <string>${LAUNCH_LOG}</string>
     <key>StandardErrorPath</key>
-    <string>${LOG_FILE}</string>
+    <string>${LAUNCH_LOG}</string>
 </dict>
 </plist>
 EOF
 info "LaunchAgent installed"
 
 # Start service
-launchctl load "$LAUNCH_AGENT_DIR/$PLIST_NAME"
+bootstrap_service_with_retry
 info "Service started"
 
 # Add to PATH hint

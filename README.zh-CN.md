@@ -148,7 +148,7 @@ smart-sleep uninstall
 brew uninstall smart-sleep
 ```
 
-**手动安装：** 在仓库目录下运行 `bash uninstall.sh`。将从 `~/.local/bin/` 移除脚本、停止守护进程、清理 sudoers 配置并恢复默认睡眠设置。
+**手动安装：** 在仓库目录下运行 `bash uninstall.sh`。它会从 `~/.local/bin/` 移除脚本、停止守护进程、清理 sudoers 配置，并恢复安装时保存的睡眠设置。如果找不到已保存的设置，卸载程序会保留当前电源设置。
 
 > **提示：** `uninstall.sh` 仅用于手动安装。Homebrew 自行管理其安装的二进制文件，Homebrew 安装请使用 `brew uninstall`。
 
