@@ -17,7 +17,17 @@ set -o pipefail
 CONFIG_FILE="${HOME}/.config/smart-sleep/config"
 LOG_FILE="${SMART_SLEEP_LOG:-/tmp/smart-sleep.log}"
 LOG_MAX_SIZE=1048576  # 1MB max log size before rotation
-STATE_FILE="/tmp/smart-sleep.state"
+STATE_DIR="${SMART_SLEEP_STATE_DIR:-${HOME}/.local/state/smart-sleep}"
+STATE_FILE="${SMART_SLEEP_STATE_FILE:-${STATE_DIR}/state}"
+PID_FILE="${SMART_SLEEP_PID_FILE:-/tmp/smart-sleep.pid}"
+LOCK_FILE="${SMART_SLEEP_LOCK_FILE:-/tmp/smart-sleep.lock}"
+PMSET_BIN="${SMART_SLEEP_PMSET_BIN:-/usr/bin/pmset}"
+SUDO_BIN="${SMART_SLEEP_SUDO_BIN:-/usr/bin/sudo}"
+IOREG_BIN="${SMART_SLEEP_IOREG_BIN:-/usr/sbin/ioreg}"
+SYSTEM_PROFILER_BIN="${SMART_SLEEP_SYSTEM_PROFILER_BIN:-/usr/sbin/system_profiler}"
+SHLOCK_BIN="${SMART_SLEEP_SHLOCK_BIN:-/usr/bin/shlock}"
+LAUNCHCTL_BIN="${SMART_SLEEP_LAUNCHCTL_BIN:-/bin/launchctl}"
+PS_BIN="${SMART_SLEEP_PS_BIN:-/bin/ps}"
 VERSION="1.1.0"
 
 # Defaults (overridden by config file)
@@ -25,6 +35,9 @@ INTERVAL="${SMART_SLEEP_INTERVAL:-5}"
 DISPLAY_SLEEP="${SMART_SLEEP_DISPLAY_SLEEP:-10}"
 ORIGINAL_DISABLESLEEP="${SMART_SLEEP_ORIGINAL_DISABLESLEEP:-0}"
 ORIGINAL_DISPLAYSLEEP="${SMART_SLEEP_ORIGINAL_DISPLAYSLEEP:-10}"
+ORIGINAL_BATTERY_DISPLAYSLEEP=""
+ORIGINAL_AC_DISPLAYSLEEP=""
+ORIGINAL_UPS_DISPLAYSLEEP=""
 
 is_positive_integer() {
     [[ "$1" =~ ^[1-9][0-9]*$ ]]
@@ -52,7 +65,7 @@ load_config() {
         if [ -n "$new_displaysleep" ] && [ "$new_displaysleep" != "$DISPLAY_SLEEP" ]; then
             if is_non_negative_integer "$new_displaysleep"; then
                 DISPLAY_SLEEP="$new_displaysleep"
-                apply_display_sleep
+                APPLIED_DISPLAY_SLEEP=""
                 log "Config reloaded: displaysleep=${DISPLAY_SLEEP}m"
             else
                 log "Ignoring invalid DISPLAY_SLEEP value in config: ${new_displaysleep}"
@@ -63,11 +76,14 @@ load_config() {
 
 # ─── State tracking ─────────────────────────────────────────────
 LAST_STATE="unknown"
+LAST_HARDWARE_STATE="unknown"
 TIMER_END=0
+APPLIED_DISPLAY_SLEEP=""
 
 # ─── Logging ─────────────────────────────────────────────────────
 log() {
-    local msg="$(date '+%Y-%m-%d %H:%M:%S') $1"
+    local msg
+    msg="$(date '+%Y-%m-%d %H:%M:%S') $1"
     echo "$msg" >> "$LOG_FILE"
     [ -t 1 ] && echo "$msg"
 
@@ -83,13 +99,18 @@ log() {
 }
 
 # ─── Display detection ───────────────────────────────────────────
-# Combines lid state + display count to correctly detect external displays.
-# Bug fix: when lid is closed, macOS only reports external displays (not built-in),
-# so display_count=1 means external is connected.
-# Uses ioreg instead of system_profiler for faster detection (ms vs 1-2s).
+# Apple Silicon exposes embedded/external display locations through DCPAVServiceProxy.
+# Fall back to system_profiler on Intel and older macOS versions.
 has_external_display() {
-    local display_count
-    display_count=$(set +o pipefail; system_profiler SPDisplaysDataType 2>/dev/null | grep -c "Resolution:")
+    local display_services display_count
+    display_services=$("$IOREG_BIN" -r -c DCPAVServiceProxy -l -w0 2>/dev/null)
+    if [ -n "$display_services" ]; then
+        grep -q '"Location" = "External"' <<< "$display_services"
+        return
+    fi
+
+    display_count=$(set +o pipefail; "$SYSTEM_PROFILER_BIN" SPDisplaysDataType 2>/dev/null | grep -c "Resolution:")
+    display_count="${display_count:-0}"
 
     if is_lid_closed; then
         # Lid closed: built-in not reported, any display = external
@@ -101,35 +122,56 @@ has_external_display() {
 }
 
 is_lid_closed() {
-    (set +o pipefail; ioreg -l 2>/dev/null | grep -q '"AppleClamshellState" = Yes')
+    (set +o pipefail; "$IOREG_BIN" -l 2>/dev/null | grep -q '"AppleClamshellState" = Yes')
 }
 
 # ─── Sleep management ────────────────────────────────────────────
 get_sleep_disabled() {
-    pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2}'
+    local value
+    value=$("$PMSET_BIN" -g 2>/dev/null | awk '/SleepDisabled/{print $2; exit}')
+    case "$value" in
+        0|1) echo "$value" ;;
+        *) return 1 ;;
+    esac
+}
+
+run_pmset() {
+    local output
+    if ! output=$("$SUDO_BIN" "$PMSET_BIN" "$@" 2>&1); then
+        log "ERROR: pmset $* failed${output:+: $output}"
+        return 1
+    fi
+}
+
+set_sleep_disabled() {
+    local target="$1" current
+    current=$(get_sleep_disabled 2>/dev/null || true)
+    [ "$current" = "$target" ] && return 0
+
+    run_pmset -a disablesleep "$target" || return 1
+    current=$(get_sleep_disabled 2>/dev/null || true)
+    if [ "$current" != "$target" ]; then
+        log "ERROR: expected SleepDisabled=${target}, got ${current:-unknown}"
+        return 1
+    fi
 }
 
 ensure_awake() {
-    if [ "$(get_sleep_disabled)" = "0" ]; then
-        sudo pmset -a disablesleep 1
-    fi
+    set_sleep_disabled 1
 }
 
 restore_sleep_policy() {
-    local target="${ORIGINAL_DISABLESLEEP:-0}"
-    if [ "$(get_sleep_disabled)" != "$target" ]; then
-        sudo pmset -a disablesleep "$target"
-    fi
+    set_sleep_disabled "${ORIGINAL_DISABLESLEEP:-0}"
 }
 
 force_sleep() {
-    log "Forcing sleep now"
-    sudo pmset -a disablesleep 0
-    pmset sleepnow
+    set_sleep_disabled 0 || return 1
+    run_pmset sleepnow
 }
 
 apply_display_sleep() {
-    sudo pmset -a displaysleep "$DISPLAY_SLEEP"
+    run_pmset -a displaysleep "$DISPLAY_SLEEP" || return 1
+    APPLIED_DISPLAY_SLEEP="$DISPLAY_SLEEP"
 }
 
 # ─── Timer feature ───────────────────────────────────────────────
@@ -153,30 +195,126 @@ handle_cancel_signal() {
 trap handle_timer_signal USR1
 trap handle_cancel_signal USR2
 
-# ─── Cleanup ─────────────────────────────────────────────────────
-# Restore original sleep settings from STATE_FILE. Uses defaults (0, 10) if missing.
-# If STATE_FILE doesn't exist, uses disablesleep 0.
-restore_sleep_settings() {
+# ─── Saved settings and cleanup ───────────────────────────────────
+state_value() {
+    local key="$1" value
+    value=$(grep -m1 "^${key}=" "$STATE_FILE" 2>/dev/null | cut -d= -f2)
+    is_non_negative_integer "$value" && echo "$value"
+}
+
+validate_state_file() {
+    awk -F= '
+        NF != 2 { invalid=1; next }
+        $1 !~ /^(ORIG_DISABLESLEEP|ORIG_DISPLAYSLEEP|ORIG_BATTERY_DISPLAYSLEEP|ORIG_AC_DISPLAYSLEEP|ORIG_UPS_DISPLAYSLEEP)$/ { invalid=1; next }
+        $2 !~ /^[0-9]+$/ { invalid=1; next }
+        seen[$1]++ { invalid=1 }
+        $1 == "ORIG_DISABLESLEEP" && $2 !~ /^[01]$/ { invalid=1 }
+        END {
+            has_display = seen["ORIG_DISPLAYSLEEP"] || seen["ORIG_BATTERY_DISPLAYSLEEP"] || seen["ORIG_AC_DISPLAYSLEEP"] || seen["ORIG_UPS_DISPLAYSLEEP"]
+            if (invalid || seen["ORIG_DISABLESLEEP"] != 1 || !has_display) exit 1
+        }
+    ' "$STATE_FILE"
+}
+
+load_original_settings() {
+    validate_state_file || return 1
+    ORIGINAL_DISABLESLEEP="$(state_value ORIG_DISABLESLEEP)"
+    case "$ORIGINAL_DISABLESLEEP" in
+        0|1) ;;
+        *) return 1 ;;
+    esac
+    ORIGINAL_DISPLAYSLEEP="$(state_value ORIG_DISPLAYSLEEP)"
+    ORIGINAL_BATTERY_DISPLAYSLEEP="$(state_value ORIG_BATTERY_DISPLAYSLEEP)"
+    ORIGINAL_AC_DISPLAYSLEEP="$(state_value ORIG_AC_DISPLAYSLEEP)"
+    ORIGINAL_UPS_DISPLAYSLEEP="$(state_value ORIG_UPS_DISPLAYSLEEP)"
+
+    [ -n "$ORIGINAL_DISPLAYSLEEP$ORIGINAL_BATTERY_DISPLAYSLEEP$ORIGINAL_AC_DISPLAYSLEEP$ORIGINAL_UPS_DISPLAYSLEEP" ]
+}
+
+snapshot_profile_displaysleep() {
+    "$PMSET_BIN" -g custom 2>/dev/null | awk '
+        /^Battery Power:/ { source="BATTERY" }
+        /^AC Power:/      { source="AC" }
+        /^UPS Power:/     { source="UPS" }
+        source && $1 == "displaysleep" && $2 ~ /^[0-9]+$/ {
+            print "ORIG_" source "_DISPLAYSLEEP=" $2
+        }
+    '
+}
+
+save_original_settings() {
     if [ -f "$STATE_FILE" ]; then
-        local orig_disablesleep orig_displaysleep
-        orig_disablesleep=$(grep '^ORIG_DISABLESLEEP=' "$STATE_FILE" | cut -d= -f2 | tr -cd '0-9')
-        orig_displaysleep=$(grep '^ORIG_DISPLAYSLEEP=' "$STATE_FILE" | cut -d= -f2 | tr -cd '0-9')
-        orig_disablesleep="${orig_disablesleep:-0}"
-        orig_displaysleep="${orig_displaysleep:-10}"
-        ORIGINAL_DISABLESLEEP="$orig_disablesleep"
-        ORIGINAL_DISPLAYSLEEP="$orig_displaysleep"
-        sudo pmset -a disablesleep "$orig_disablesleep" displaysleep "$orig_displaysleep" 2>/dev/null
-        rm -f "$STATE_FILE"
-    else
-        sudo pmset -a disablesleep 0 2>/dev/null
+        if ! load_original_settings; then
+            log "ERROR: invalid saved power settings in $STATE_FILE"
+            return 1
+        fi
+        return 0
     fi
+
+    local orig_disablesleep profile_settings state_tmp
+    if ! orig_disablesleep=$(get_sleep_disabled 2>/dev/null); then
+        log "ERROR: unable to read current SleepDisabled setting"
+        return 1
+    fi
+    profile_settings=$(snapshot_profile_displaysleep)
+    if [ -z "$profile_settings" ]; then
+        log "ERROR: unable to snapshot display sleep settings"
+        return 1
+    fi
+
+    mkdir -p "$STATE_DIR" || return 1
+    state_tmp="${STATE_FILE}.$$"
+    if ! (umask 077; {
+        echo "ORIG_DISABLESLEEP=${orig_disablesleep}"
+        echo "$profile_settings"
+    } > "$state_tmp" && mv "$state_tmp" "$STATE_FILE"); then
+        rm -f "$state_tmp"
+        log "ERROR: unable to save original power settings"
+        return 1
+    fi
+
+    if ! load_original_settings; then
+        log "ERROR: invalid saved power settings in $STATE_FILE"
+        return 1
+    fi
+    log "Saved original settings: disablesleep=${ORIGINAL_DISABLESLEEP}, battery=${ORIGINAL_BATTERY_DISPLAYSLEEP:-n/a}, ac=${ORIGINAL_AC_DISPLAYSLEEP:-n/a}, ups=${ORIGINAL_UPS_DISPLAYSLEEP:-n/a}"
+}
+
+restore_sleep_settings() {
+    if [ ! -f "$STATE_FILE" ]; then
+        return 0
+    fi
+
+    if ! load_original_settings; then
+        log "ERROR: invalid saved power settings in $STATE_FILE"
+        return 1
+    fi
+    local failed=0
+    set_sleep_disabled "$ORIGINAL_DISABLESLEEP" || failed=1
+
+    if [ -n "$ORIGINAL_DISPLAYSLEEP" ]; then
+        run_pmset -a displaysleep "$ORIGINAL_DISPLAYSLEEP" || failed=1
+    else
+        [ -z "$ORIGINAL_BATTERY_DISPLAYSLEEP" ] || run_pmset -b displaysleep "$ORIGINAL_BATTERY_DISPLAYSLEEP" || failed=1
+        [ -z "$ORIGINAL_AC_DISPLAYSLEEP" ] || run_pmset -c displaysleep "$ORIGINAL_AC_DISPLAYSLEEP" || failed=1
+        [ -z "$ORIGINAL_UPS_DISPLAYSLEEP" ] || run_pmset -u displaysleep "$ORIGINAL_UPS_DISPLAYSLEEP" || failed=1
+    fi
+
+    if [ "$failed" -ne 0 ]; then
+        log "ERROR: original power settings were not fully restored; keeping $STATE_FILE"
+        return 1
+    fi
+
+    rm -f "$STATE_FILE"
+    log "Original power settings restored"
 }
 
 cleanup() {
     log "Shutting down, restoring sleep settings..."
-    restore_sleep_settings
-    rm -f /tmp/smart-sleep.pid /tmp/smart-sleep.lock
-    exit 0
+    local exit_code=0
+    restore_sleep_settings || exit_code=1
+    rm -f "$PID_FILE" "$LOCK_FILE"
+    exit "$exit_code"
 }
 
 trap cleanup INT TERM
@@ -209,14 +347,23 @@ EOF
 }
 
 get_pid() {
-    local pid_file="/tmp/smart-sleep.pid"
-    if [ -f "$pid_file" ]; then
-        local pid
-        pid=$(cat "$pid_file" 2>/dev/null)
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            echo "$pid"
-        fi
+    [ -f "$PID_FILE" ] || return 1
+
+    local pid command
+    pid=$(cat "$PID_FILE" 2>/dev/null)
+    if ! [[ "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+        rm -f "$PID_FILE"
+        return 1
     fi
+
+    command=$("$PS_BIN" -p "$pid" -o command= 2>/dev/null)
+    case "$command" in
+        *smart-sleep*" daemon") echo "$pid" ;;
+        *)
+            rm -f "$PID_FILE"
+            return 1
+            ;;
+    esac
 }
 
 get_launch_agent_path() {
@@ -225,6 +372,23 @@ get_launch_agent_path() {
 
 launch_agent_exists() {
     [ -f "$(get_launch_agent_path)" ]
+}
+
+launch_domain() {
+    echo "gui/$(id -u)"
+}
+
+service_loaded() {
+    "$LAUNCHCTL_BIN" print "$(launch_domain)/com.smart-sleep" >/dev/null 2>&1
+}
+
+bootout_service() {
+    service_loaded || return 1
+    "$LAUNCHCTL_BIN" bootout "$(launch_domain)/com.smart-sleep"
+}
+
+bootstrap_service() {
+    "$LAUNCHCTL_BIN" bootstrap "$(launch_domain)" "$(get_launch_agent_path)"
 }
 
 cmd_install() {
@@ -236,10 +400,10 @@ cmd_install() {
 
     [ "$(uname)" = "Darwin" ] || { echo "This tool only works on macOS"; exit 1; }
 
-    # Stop existing instance (always unload to clear stale launchd registration)
-    launchctl unload "$launch_agent_dir/$plist_name" 2>/dev/null || true
-    pkill -f "smart-sleep start" 2>/dev/null || true
+    # Stop both launchd-managed and manually started instances.
+    bootout_service >/dev/null 2>&1 || true
     sleep 1
+    stop_daemon_process || true
 
     # Configure sudoers for passwordless pmset
     if [ ! -f "$sudoers_file" ]; then
@@ -269,22 +433,27 @@ cmd_install() {
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
     <key>EnvironmentVariables</key>
     <dict>
         <key>SMART_SLEEP_LOG</key>
         <string>${LOG_FILE}</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>${LOG_FILE}</string>
+    <string>${LOG_FILE}.launchd</string>
     <key>StandardErrorPath</key>
-    <string>${LOG_FILE}</string>
+    <string>${LOG_FILE}.launchd</string>
 </dict>
 </plist>
 PLIST
     echo "[✓] LaunchAgent installed"
 
-    launchctl load "$launch_agent_dir/$plist_name"
+    bootstrap_service
     echo "[✓] Service started"
     echo ""
     echo "Usage: smart-sleep status | timer | timer-off | stop"
@@ -297,27 +466,31 @@ cmd_uninstall() {
     local sudoers_file="/etc/sudoers.d/smart-sleep"
 
     # Stop service
-    if launchctl list 2>/dev/null | grep -q "com.smart-sleep"; then
-        launchctl unload "$launch_agent_dir/$plist_name" 2>/dev/null
-        echo "[✓] Service stopped"
-    fi
-    pkill -f "smart-sleep start" 2>/dev/null || true
+    local was_running=0
+    service_loaded && was_running=1
+    bootout_service >/dev/null 2>&1 || true
+    sleep 1
+    stop_daemon_process || true
+    [ "$was_running" -eq 0 ] || echo "[✓] Service stopped"
 
     # Restore sleep settings
-    restore_sleep_settings
+    if ! restore_sleep_settings; then
+        echo "[✗] Power settings could not be restored; uninstall aborted"
+        return 1
+    fi
     echo "[✓] Sleep settings restored"
 
     # Remove LaunchAgent and temp files
     local plist_path="$launch_agent_dir/$plist_name"
-    local log_path="/tmp/smart-sleep.log"
+    local log_path="$LOG_FILE"
     if [ -f "$plist_path" ]; then
-        log_path=$(/usr/libexec/PlistBuddy -c "Print :StandardOutPath" "$plist_path" 2>/dev/null || echo "/tmp/smart-sleep.log")
         rm "$plist_path" && echo "[✓] LaunchAgent removed"
     fi
-    [ -f "/tmp/smart-sleep.pid" ] && rm "/tmp/smart-sleep.pid"
-    [ -f "/tmp/smart-sleep.lock" ] && rm "/tmp/smart-sleep.lock"
+    [ -f "$PID_FILE" ] && rm "$PID_FILE"
+    [ -f "$LOCK_FILE" ] && rm "$LOCK_FILE"
     [ -f "$log_path" ] && rm "$log_path" && echo "[✓] Log removed"
     [ -f "${log_path}.old" ] && rm "${log_path}.old"
+    [ -f "${log_path}.launchd" ] && rm "${log_path}.launchd"
 
     # Remove sudoers
     if [ -f "$sudoers_file" ]; then
@@ -331,8 +504,16 @@ cmd_uninstall() {
 cmd_status() {
     local pid
     pid=$(get_pid)
-    local sleep_disabled
-    sleep_disabled=$(get_sleep_disabled)
+    local sleep_disabled sleep_status
+    if sleep_disabled=$(get_sleep_disabled); then
+        case "$sleep_disabled" in
+            1) sleep_status="disabled" ;;
+            0) sleep_status="enabled" ;;
+            *) sleep_status="unknown" ;;
+        esac
+    else
+        sleep_status="unknown"
+    fi
 
     echo "smart-sleep v${VERSION}"
     echo "─────────────────────────"
@@ -343,7 +524,7 @@ cmd_status() {
         echo "Daemon:    not running"
     fi
 
-    echo "Sleep:     $([ "$sleep_disabled" = "1" ] && echo "disabled" || echo "enabled")"
+    echo "Sleep:     $sleep_status"
 
     if has_external_display; then
         echo "Display:   external detected"
@@ -382,17 +563,14 @@ stop_daemon_process() {
 }
 
 cmd_stop() {
-    local plist_path
-    local stopped=0
-    plist_path="$(get_launch_agent_path)"
+    local stopped=0 pid
+    service_loaded && stopped=1
+    pid=$(get_pid 2>/dev/null || true)
+    [ -n "$pid" ] && stopped=1
 
-    if [ -f "$plist_path" ]; then
-        launchctl unload "$plist_path" 2>/dev/null || true
-    fi
-
-    if stop_daemon_process; then
-        stopped=1
-    fi
+    bootout_service >/dev/null 2>&1 || true
+    sleep 1
+    stop_daemon_process || true
 
     if [ "$stopped" -eq 1 ]; then
         echo "Stopped smart-sleep"
@@ -405,8 +583,12 @@ cmd_timer() {
     local pid
     pid=$(get_pid)
     if [ -n "$pid" ]; then
-        kill -USR1 "$pid" 2>/dev/null
-        echo "Timer set: sleep disabled for 1 hour"
+        if kill -USR1 "$pid" 2>/dev/null; then
+            echo "Timer set: sleep disabled for 1 hour"
+        else
+            echo "Failed to signal smart-sleep (PID $pid)" >&2
+            return 1
+        fi
     else
         echo "smart-sleep is not running. Start it first."
         exit 1
@@ -417,8 +599,12 @@ cmd_timer_off() {
     local pid
     pid=$(get_pid)
     if [ -n "$pid" ]; then
-        kill -USR2 "$pid" 2>/dev/null
-        echo "Timer cancelled"
+        if kill -USR2 "$pid" 2>/dev/null; then
+            echo "Timer cancelled"
+        else
+            echo "Failed to signal smart-sleep (PID $pid)" >&2
+            return 1
+        fi
     else
         echo "smart-sleep is not running"
     fi
@@ -466,94 +652,98 @@ cmd_set() {
     esac
 }
 
-# ─── Main loop
-# Save original pmset values for restoration
-save_original_settings() {
-    if [ ! -f "$STATE_FILE" ]; then
-        local orig_displaysleep
-        local orig_disablesleep
-        orig_displaysleep=$(pmset -g 2>/dev/null | awk '/displaysleep/{print $2}')
-        orig_disablesleep=$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2}')
-        ORIGINAL_DISPLAYSLEEP="${orig_displaysleep:-10}"
-        ORIGINAL_DISABLESLEEP="${orig_disablesleep:-0}"
-        echo "ORIG_DISPLAYSLEEP=${orig_displaysleep:-10}" > "$STATE_FILE"
-        echo "ORIG_DISABLESLEEP=${orig_disablesleep:-0}" >> "$STATE_FILE"
-        log "Saved original settings: displaysleep=${orig_displaysleep}, disablesleep=${orig_disablesleep}"
+# ─── Main loop ────────────────────────────────────────────────────
+ensure_display_sleep() {
+    [ "$APPLIED_DISPLAY_SLEEP" = "$DISPLAY_SLEEP" ] && return 0
+    apply_display_sleep
+}
+
+run_cycle() {
+    local external_display="no" lid="open" hardware_state
+
+    load_config
+    ensure_display_sleep || true
+
+    has_external_display && external_display="yes"
+    is_lid_closed && lid="closed"
+    hardware_state="${external_display}:${lid}"
+    if [ "$hardware_state" != "$LAST_HARDWARE_STATE" ]; then
+        log "Hardware state: external_display=${external_display}, lid=${lid}"
+        LAST_HARDWARE_STATE="$hardware_state"
+    fi
+
+    if is_timer_active; then
+        if ensure_awake; then
+            if [ "$LAST_STATE" != "timer" ]; then
+                log "Timer active, keeping awake"
+            fi
+            LAST_STATE="timer"
+        else
+            LAST_STATE="error_timer"
+        fi
+        return
+    elif [ "$LAST_STATE" = "timer" ]; then
+        log "Timer expired, resuming normal detection"
+        LAST_STATE="unknown"
+    fi
+
+    if [ "$external_display" = "yes" ]; then
+        if ensure_awake; then
+            if [ "$LAST_STATE" != "display_connected" ]; then
+                log "External display detected, sleep disabled"
+            fi
+            LAST_STATE="display_connected"
+        else
+            LAST_STATE="error_awake"
+        fi
+    elif [ "$lid" = "closed" ]; then
+        if [ "$LAST_STATE" != "sleeping" ]; then
+            log "No external display + lid closed, requesting sleep"
+        fi
+        # Repeat after every wake while this unsafe state persists.
+        if force_sleep; then
+            LAST_STATE="sleeping"
+        else
+            LAST_STATE="error_sleep"
+        fi
     else
-        ORIGINAL_DISPLAYSLEEP=$(grep '^ORIG_DISPLAYSLEEP=' "$STATE_FILE" | cut -d= -f2 | tr -cd '0-9')
-        ORIGINAL_DISABLESLEEP=$(grep '^ORIG_DISABLESLEEP=' "$STATE_FILE" | cut -d= -f2 | tr -cd '0-9')
-        ORIGINAL_DISPLAYSLEEP="${ORIGINAL_DISPLAYSLEEP:-10}"
-        ORIGINAL_DISABLESLEEP="${ORIGINAL_DISABLESLEEP:-0}"
+        if restore_sleep_policy; then
+            if [ "$LAST_STATE" != "no_external" ]; then
+                log "No external display, lid open, restored idle sleep"
+            fi
+            LAST_STATE="no_external"
+        else
+            LAST_STATE="error_restore"
+        fi
     fi
 }
 
 run_daemon() {
-    # Prevent multiple instances: use flock during critical section (check + write PID)
-    local lock_file="/tmp/smart-sleep.lock"
-    exec 200>"$lock_file"
-    if ! flock -n 200; then
+    # shlock atomically replaces stale locks and is included with macOS.
+    if ! "$SHLOCK_BIN" -f "$LOCK_FILE" -p "$$"; then
         echo "Another instance is starting"
         exit 1
     fi
 
-    # Critical section: holding lock
     local existing_pid
     existing_pid=$(get_pid)
     if [ -n "$existing_pid" ] && [ "$existing_pid" != "$$" ]; then
+        rm -f "$LOCK_FILE"
         echo "smart-sleep is already running (PID $existing_pid)"
         exit 1
     fi
 
-    echo $$ > /tmp/smart-sleep.pid
-    exec 200>&-  # Release lock
+    echo $$ > "$PID_FILE"
 
     log "smart-sleep v${VERSION} started (interval=${INTERVAL}s, displaysleep=${DISPLAY_SLEEP}m)"
 
-    # Save original settings before modifying
-    save_original_settings
-
-    # Initialize display sleep setting
-    apply_display_sleep
+    if ! save_original_settings; then
+        rm -f "$PID_FILE" "$LOCK_FILE"
+        exit 1
+    fi
 
     while true; do
-        load_config
-
-        # Timer override: if timer is active, keep awake regardless
-        if is_timer_active; then
-            ensure_awake
-            if [ "$LAST_STATE" != "timer" ]; then
-                log "Timer active, keeping awake"
-                LAST_STATE="timer"
-            fi
-            sleep "$INTERVAL"
-            continue
-        elif [ "$LAST_STATE" = "timer" ]; then
-            log "Timer expired, resuming normal detection"
-            LAST_STATE="unknown"
-        fi
-
-        if has_external_display; then
-            ensure_awake
-            if [ "$LAST_STATE" != "display_connected" ]; then
-                log "External display detected, sleep disabled"
-                LAST_STATE="display_connected"
-            fi
-        else
-            if is_lid_closed; then
-                if [ "$LAST_STATE" != "sleeping" ]; then
-                    log "No external display + lid closed, forcing sleep"
-                    LAST_STATE="sleeping"
-                    force_sleep
-                fi
-            else
-                restore_sleep_policy
-                if [ "$LAST_STATE" != "no_external" ]; then
-                    log "No external display, lid open, restoring idle sleep"
-                    LAST_STATE="no_external"
-                fi
-            fi
-        fi
-
+        run_cycle
         sleep "$INTERVAL"
     done
 }
@@ -563,15 +753,11 @@ cmd_start() {
     plist_path="$(get_launch_agent_path)"
 
     if launch_agent_exists; then
-        if launchctl load "$plist_path" 2>/dev/null; then
+        if service_loaded; then
+            echo "smart-sleep is already running"
+        elif bootstrap_service; then
             echo "Started smart-sleep LaunchAgent"
         else
-            local pid
-            pid=$(get_pid)
-            if [ -n "$pid" ]; then
-                echo "smart-sleep is already running (PID $pid)"
-                return 0
-            fi
             echo "Failed to start LaunchAgent"
             return 1
         fi
@@ -582,17 +768,19 @@ cmd_start() {
 }
 
 # ─── Entry point ─────────────────────────────────────────────────
-case "${1:-start}" in
-    start)      cmd_start ;;
-    daemon)     run_daemon ;;
-    stop)       cmd_stop ;;
-    install)    cmd_install ;;
-    uninstall)  cmd_uninstall ;;
-    status)     cmd_status ;;
-    set)        cmd_set "$2" "$3" ;;
-    timer)      cmd_timer ;;
-    timer-off)  cmd_timer_off ;;
-    version)    echo "smart-sleep v${VERSION}" ;;
-    help|-h|--help) usage ;;
-    *)          echo "Unknown command: $1"; usage ;;
-esac
+if [ "${SMART_SLEEP_SOURCE_ONLY:-0}" != "1" ]; then
+    case "${1:-start}" in
+        start)      cmd_start ;;
+        daemon)     run_daemon ;;
+        stop)       cmd_stop ;;
+        install)    cmd_install ;;
+        uninstall)  cmd_uninstall ;;
+        status)     cmd_status ;;
+        set)        cmd_set "$2" "$3" ;;
+        timer)      cmd_timer ;;
+        timer-off)  cmd_timer_off ;;
+        version)    echo "smart-sleep v${VERSION}" ;;
+        help|-h|--help) usage ;;
+        *)          echo "Unknown command: $1"; usage ;;
+    esac
+fi

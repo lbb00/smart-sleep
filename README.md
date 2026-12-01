@@ -148,7 +148,7 @@ smart-sleep uninstall
 brew uninstall smart-sleep
 ```
 
-**Manual install:** Run `bash uninstall.sh` from the repo directory. This removes the script from `~/.local/bin/`, stops the daemon, cleans up sudoers, and restores default sleep settings.
+**Manual install:** Run `bash uninstall.sh` from the repo directory. This removes the script from `~/.local/bin/`, stops the daemon, cleans up sudoers, and restores the sleep settings saved during installation. If no saved settings exist, the uninstaller leaves the current power settings unchanged.
 
 > **Note:** `uninstall.sh` is for manual install only. Homebrew manages its own binaries; use `brew uninstall` for Homebrew installs.
 
